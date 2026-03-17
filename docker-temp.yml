@@ -1,0 +1,248 @@
+version: "3.9"
+
+# ============================================================
+#  REAL-TIME ORDER PIPELINE — Stack locale completo
+#  Avvio: docker compose up -d
+#  Stop:  docker compose down -v
+# ============================================================
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.9.1
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: "81HqDtbqAywKSOumSha3BhWNOdQ26slT6K0YaZeZyPs="
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    # Connessione Kafka (usata dai DAG)
+    AIRFLOW_CONN_KAFKA_DEFAULT: >
+      kafka://broker:29092
+    # Connessione MinIO / S3
+    AIRFLOW_CONN_MINIO_DEFAULT: >
+      aws://minioadmin:minioadmin@?endpoint_url=http%3A%2F%2Fminio%3A9000&region_name=us-east-1
+  volumes:
+    - ../airflow/dags:/opt/airflow/dags
+    - ../airflow/plugins:/opt/airflow/plugins
+    - airflow-logs:/opt/airflow/logs
+    - ../airflow/requirements.txt:/requirements.txt
+  depends_on:
+    postgres:
+      condition: service_healthy
+    broker:
+      condition: service_healthy
+  networks:
+    - pipeline-net
+
+services:
+
+  # ----------------------------------------------------------
+  # KAFKA — Zookeeper
+  # ----------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pipeline-net
+
+  # ----------------------------------------------------------
+  # KAFKA — Broker
+  # ----------------------------------------------------------
+  broker:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: broker
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"       # accesso dall'host (producer Python locale)
+      - "29092:29092"     # accesso interno tra container
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://broker:29092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - pipeline-net
+
+  # ----------------------------------------------------------
+  # KAFKA — Topic initializer (crea i topic con 3 partizioni)
+  # ----------------------------------------------------------
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kafka-init
+    depends_on:
+      broker:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "
+      echo 'Creazione topic...'
+      kafka-topics --bootstrap-server broker:29092 --create --if-not-exists --topic orders    --partitions 3 --replication-factor 1
+      kafka-topics --bootstrap-server broker:29092 --create --if-not-exists --topic users     --partitions 3 --replication-factor 1
+      kafka-topics --bootstrap-server broker:29092 --create --if-not-exists --topic inventory --partitions 3 --replication-factor 1
+      echo 'Topic creati:'
+      kafka-topics --bootstrap-server broker:29092 --list
+      "
+    networks:
+      - pipeline-net
+
+  # ----------------------------------------------------------
+  # KAFKA UI — interfaccia web per ispezionare topic e messaggi
+  # Apri: http://localhost:8080
+  # ----------------------------------------------------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      broker:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: broker:29092
+    networks:
+      - pipeline-net
+
+  # ----------------------------------------------------------
+  # MINIO — Object storage compatibile S3 (Data Lake locale)
+  # Console: http://localhost:9001  user: minioadmin  pass: minioadmin
+  # ----------------------------------------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    ports:
+      - "9000:9000"   # API S3
+      - "9001:9001"   # Console web
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pipeline-net
+
+  # Crea i bucket bronze/silver/gold all'avvio
+  minio-init:
+    image: minio/mc:latest
+    container_name: minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      mc alias set local http://minio:9000 minioadmin minioadmin
+      mc mb --ignore-existing local/datalake
+      mc mb --ignore-existing local/datalake/bronze
+      mc mb --ignore-existing local/datalake/silver
+      mc mb --ignore-existing local/datalake/gold
+      echo 'Bucket creati: bronze, silver, gold'
+      "
+    networks:
+      - pipeline-net
+
+  # ----------------------------------------------------------
+  # POSTGRES — Database per Airflow metadata
+  # ----------------------------------------------------------
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - pipeline-net
+
+  # ----------------------------------------------------------
+  # AIRFLOW — Init (crea DB + utente admin)
+  # ----------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        pip install -r /requirements.txt --quiet
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com \
+          --password admin
+        echo "Airflow inizializzato. Utente: admin / Password: admin"
+    restart: "no"
+
+  # ----------------------------------------------------------
+  # AIRFLOW — Webserver
+  # Apri: http://localhost:8081  user: admin  pass: admin
+  # ----------------------------------------------------------
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    command: bash -c "pip install -r /requirements.txt --quiet && airflow webserver"
+    ports:
+      - "8081:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ----------------------------------------------------------
+  # AIRFLOW — Scheduler
+  # ----------------------------------------------------------
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    command: bash -c "pip install -r /requirements.txt --quiet && airflow scheduler"
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+networks:
+  pipeline-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  airflow-logs:
+  minio-data:
