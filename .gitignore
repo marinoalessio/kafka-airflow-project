@@ -1,3 +1,1 @@
-producer/venv
-docker/venv
-airflow/venv
+**/venv/
