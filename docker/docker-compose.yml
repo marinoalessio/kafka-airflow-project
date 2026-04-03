@@ -1,0 +1,40 @@
+version: "3.9"
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.9.1
+  environment: &airflow-env 
+
+  networks:
+    - pipeline-net
+
+services: 
+
+  # ----------------------------------------------------------
+  # KAFKA — Zookeeper
+  # ----------------------------------------------------------
+  zookeeper: 
+    image: conflientinc/cp-zookeeper:7.6.0
+    container_name: zookeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pipeline-net
+
+  broker:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: broker
+    depends_on: 
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"     # access from host (local producer Python)
+      - "29092:29092"   # internal access between containers
+    environment: 
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
