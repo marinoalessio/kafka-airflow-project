@@ -133,7 +133,7 @@ EVENT_GENERATORS = {
 delivered_count = {"total": 0, "errors": 0}
 
 
-def delivery_report(err, msg):
+def delivery_report(err, msg) -> None:
     if err is not None:
         delivered_count["errors"] += 1
         print(f"  ✗ Delivery Error on {msg.topic()}: {err}")
@@ -141,7 +141,7 @@ def delivery_report(err, msg):
         delivered_count["total"] += 1 
         if delivered_count["total"] % 50 == 0:
             print(
-                f"  ✓ {delivered_count["total"]} messages delivered"
+                f"  ✓ {delivered_count['total']} messages delivered"
                 f"(errors: {delivered_count["errors"]})"
             )
 
